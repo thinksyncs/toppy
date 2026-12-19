@@ -5,8 +5,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::thread;
 use std::time::{Duration, Instant};
 use toppy_core::audit::{
-    append_event_signed, default_audit_log_path, load_entries, now_unix_ms, ship_entries,
-    ship_entry, verify_chain_remote, verify_chain_with_signing_key, AuditEvent,
+    append_event_signed, default_audit_log_path, deliver_entry, deliver_log, now_unix_ms,
+    queue_entry, verify_chain_remote, verify_chain_with_signing_key, AuditEvent,
     AuditRemoteVerifyConfig, AuditShipConfig,
 };
 use toppy_core::auth::{extract_jwt_identity, AuthIdentity};
@@ -101,6 +101,9 @@ enum AuditCommands {
         /// Number of entries per remote request
         #[arg(long)]
         batch_size: Option<usize>,
+        /// Retry only unacknowledged deliveries for this log and destination
+        #[arg(long)]
+        pending: bool,
     },
     /// Ask a remote endpoint to verify the local audit chain
     RemoteVerify {
@@ -295,10 +298,17 @@ fn try_audit_event_with_subject(
         reason,
     };
     let signing_key = audit_signing_key_from_env_or_config();
-    match append_event_signed(path, now_unix_ms(), event, signing_key.as_deref()) {
+    match append_event_signed(&path, now_unix_ms(), event, signing_key.as_deref()) {
         Ok(entry) => {
             if let Some(cfg) = audit_ship_config_from_env_or_config() {
-                if let Err(err) = ship_entry(&entry, &cfg) {
+                // Never skip a sequence. A failed replay records its own event
+                // without immediately repeating the failing network request.
+                let result = if action == "audit.ship" && !allowed {
+                    queue_entry(&path, &entry, &cfg)
+                } else {
+                    deliver_entry(&path, &entry, &cfg).map(|_| ())
+                };
+                if let Err(err) = result {
                     eprintln!("audit ship failed: {}", err);
                 }
             }
@@ -1384,135 +1394,124 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Some(Commands::Audit { command }) => {
-            match command {
-                AuditCommands::Verify { path, signing_key } => {
-                    let path = path
-                        .map(std::path::PathBuf::from)
-                        .or_else(audit_log_path_from_env_or_config)
-                        .unwrap_or_else(default_audit_log_path);
-                    let signing_key = signing_key
-                        .map(|value| value.into_bytes())
-                        .or_else(audit_signing_key_from_env_or_config);
-                    match verify_chain_with_signing_key(&path, signing_key.as_deref()) {
-                        Ok(()) => {
-                            println!("audit ok: {}", path.display());
-                            try_audit_event(
-                                "audit.verify",
-                                &path.display().to_string(),
-                                true,
-                                Some("ok".to_string()),
-                            );
-                            std::process::exit(0);
-                        }
-                        Err(err) => {
-                            eprintln!("audit invalid: {}: {}", path.display(), err);
-                            try_audit_event(
-                                "audit.verify",
-                                &path.display().to_string(),
-                                false,
-                                Some(format!("invalid: {}", err)),
-                            );
-                            std::process::exit(1);
-                        }
+        Some(Commands::Audit { command }) => match command {
+            AuditCommands::Verify { path, signing_key } => {
+                let path = path
+                    .map(std::path::PathBuf::from)
+                    .or_else(audit_log_path_from_env_or_config)
+                    .unwrap_or_else(default_audit_log_path);
+                let signing_key = signing_key
+                    .map(|value| value.into_bytes())
+                    .or_else(audit_signing_key_from_env_or_config);
+                match verify_chain_with_signing_key(&path, signing_key.as_deref()) {
+                    Ok(()) => {
+                        println!("audit ok: {}", path.display());
+                        try_audit_event(
+                            "audit.verify",
+                            &path.display().to_string(),
+                            true,
+                            Some("ok".to_string()),
+                        );
+                        std::process::exit(0);
                     }
-                }
-                AuditCommands::Ship { path, batch_size } => {
-                    let path = path
-                        .map(std::path::PathBuf::from)
-                        .or_else(audit_log_path_from_env_or_config)
-                        .unwrap_or_else(default_audit_log_path);
-                    let cfg = match audit_ship_config_from_env_or_config() {
-                        Some(cfg) => cfg,
-                        None => {
-                            eprintln!("audit ship config missing: set TOPPY_AUDIT_SHIP_URL or audit_ship_url");
-                            std::process::exit(2);
-                        }
-                    };
-                    let entries = match load_entries(&path) {
-                        Ok(entries) => entries,
-                        Err(err) => {
-                            eprintln!("audit read failed: {}: {}", path.display(), err);
-                            try_audit_event_with_subject(
-                                "audit.ship",
-                                &path.display().to_string(),
-                                false,
-                                Some(format!("read failed: {}", err)),
-                                best_effort_audit_subject(),
-                            );
-                            std::process::exit(1);
-                        }
-                    };
-                    let batch_size = audit_ship_batch_size(batch_size);
-                    let mut shipped = 0usize;
-                    for chunk in entries.chunks(batch_size) {
-                        if let Err(err) = ship_entries(chunk, &cfg) {
-                            eprintln!("audit ship failed: {}: {}", path.display(), err);
-                            try_audit_event_with_subject(
-                                "audit.ship",
-                                &path.display().to_string(),
-                                false,
-                                Some(format!("ship failed: {}", err)),
-                                best_effort_audit_subject(),
-                            );
-                            std::process::exit(1);
-                        }
-                        shipped += chunk.len();
-                    }
-                    println!("audit shipped: {} entries from {}", shipped, path.display());
-                    try_audit_event_with_subject(
-                        "audit.ship",
-                        &path.display().to_string(),
-                        true,
-                        Some(format!("shipped={} batch_size={}", shipped, batch_size)),
-                        best_effort_audit_subject(),
-                    );
-                    std::process::exit(0);
-                }
-                AuditCommands::RemoteVerify {
-                    path,
-                    url,
-                    token,
-                    timeout_secs,
-                } => {
-                    let path = path
-                        .map(std::path::PathBuf::from)
-                        .or_else(audit_log_path_from_env_or_config)
-                        .unwrap_or_else(default_audit_log_path);
-                    let cfg = match audit_remote_verify_config(url, token, timeout_secs) {
-                        Some(cfg) => cfg,
-                        None => {
-                            eprintln!("audit remote-verify config missing: set --url or TOPPY_AUDIT_VERIFY_URL");
-                            std::process::exit(2);
-                        }
-                    };
-                    match verify_chain_remote(&path, &cfg) {
-                        Ok(message) => {
-                            println!("audit remote verify ok: {} ({})", path.display(), message);
-                            try_audit_event_with_subject(
-                                "audit.remote_verify",
-                                &path.display().to_string(),
-                                true,
-                                Some(message),
-                                best_effort_audit_subject(),
-                            );
-                            std::process::exit(0);
-                        }
-                        Err(err) => {
-                            eprintln!("audit remote verify failed: {}: {}", path.display(), err);
-                            try_audit_event_with_subject(
-                                "audit.remote_verify",
-                                &path.display().to_string(),
-                                false,
-                                Some(format!("remote verify failed: {}", err)),
-                                best_effort_audit_subject(),
-                            );
-                            std::process::exit(1);
-                        }
+                    Err(err) => {
+                        eprintln!("audit invalid: {}: {}", path.display(), err);
+                        try_audit_event(
+                            "audit.verify",
+                            &path.display().to_string(),
+                            false,
+                            Some(format!("invalid: {}", err)),
+                        );
+                        std::process::exit(1);
                     }
                 }
             }
-        }
+            AuditCommands::Ship {
+                path,
+                batch_size,
+                pending,
+            } => {
+                let path = path
+                    .map(std::path::PathBuf::from)
+                    .or_else(audit_log_path_from_env_or_config)
+                    .unwrap_or_else(default_audit_log_path);
+                let cfg = match audit_ship_config_from_env_or_config() {
+                    Some(cfg) => cfg,
+                    None => {
+                        eprintln!(
+                            "audit ship config missing: set TOPPY_AUDIT_SHIP_URL or audit_ship_url"
+                        );
+                        std::process::exit(2);
+                    }
+                };
+                let batch_size = audit_ship_batch_size(batch_size);
+                let shipped = match deliver_log(&path, &cfg, batch_size, pending) {
+                    Ok(count) => count,
+                    Err(err) => {
+                        eprintln!("audit ship failed: {}: {}", path.display(), err);
+                        try_audit_event_with_subject(
+                            "audit.ship",
+                            &path.display().to_string(),
+                            false,
+                            Some("delivery failed; inspect the log and pending queue".to_string()),
+                            best_effort_audit_subject(),
+                        );
+                        std::process::exit(1);
+                    }
+                };
+                println!("audit shipped: {} entries from {}", shipped, path.display());
+                try_audit_event_with_subject(
+                    "audit.ship",
+                    &path.display().to_string(),
+                    true,
+                    Some(format!("shipped={} batch_size={}", shipped, batch_size)),
+                    best_effort_audit_subject(),
+                );
+                std::process::exit(0);
+            }
+            AuditCommands::RemoteVerify {
+                path,
+                url,
+                token,
+                timeout_secs,
+            } => {
+                let path = path
+                    .map(std::path::PathBuf::from)
+                    .or_else(audit_log_path_from_env_or_config)
+                    .unwrap_or_else(default_audit_log_path);
+                let cfg = match audit_remote_verify_config(url, token, timeout_secs) {
+                    Some(cfg) => cfg,
+                    None => {
+                        eprintln!("audit remote-verify config missing: set --url or TOPPY_AUDIT_VERIFY_URL");
+                        std::process::exit(2);
+                    }
+                };
+                match verify_chain_remote(&path, &cfg) {
+                    Ok(message) => {
+                        println!("audit remote verify ok: {} ({})", path.display(), message);
+                        try_audit_event_with_subject(
+                            "audit.remote_verify",
+                            &path.display().to_string(),
+                            true,
+                            Some(message),
+                            best_effort_audit_subject(),
+                        );
+                        std::process::exit(0);
+                    }
+                    Err(err) => {
+                        eprintln!("audit remote verify failed: {}: {}", path.display(), err);
+                        try_audit_event_with_subject(
+                            "audit.remote_verify",
+                            &path.display().to_string(),
+                            false,
+                            Some(format!("remote verify failed: {}", err)),
+                            best_effort_audit_subject(),
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+        },
         None => {
             println!("No subcommand provided. Try `toppy doctor`.");
         }

@@ -43,8 +43,8 @@ pub fn extract_jwt_identity(token: &str) -> Result<AuthIdentity, String> {
     let decoded = URL_SAFE_NO_PAD
         .decode(payload)
         .map_err(|e| format!("jwt payload decode failed: {}", e))?;
-    let claims: serde_json::Value = serde_json::from_slice(&decoded)
-        .map_err(|e| format!("jwt payload parse failed: {}", e))?;
+    let claims: serde_json::Value =
+        serde_json::from_slice(&decoded).map_err(|e| format!("jwt payload parse failed: {}", e))?;
     let claims_obj = claims
         .as_object()
         .ok_or_else(|| "jwt payload must be a JSON object".to_string())?;
@@ -185,7 +185,13 @@ mod tests {
 
         let identity = extract_jwt_identity(&token).expect("extract");
         assert_eq!(identity.subject.as_deref(), Some("user-123"));
-        assert_eq!(identity.claims.get("iss").map(String::as_str), Some("https://issuer.example"));
-        assert_eq!(identity.claims.get("aud").map(String::as_str), Some("toppy"));
+        assert_eq!(
+            identity.claims.get("iss").map(String::as_str),
+            Some("https://issuer.example")
+        );
+        assert_eq!(
+            identity.claims.get("aud").map(String::as_str),
+            Some("toppy")
+        );
     }
 }

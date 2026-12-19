@@ -59,9 +59,7 @@ impl PolicyRule {
     }
 
     fn matches(&self, target: &Target) -> bool {
-        self.network_matches(target)
-            && self.subject_matches(target)
-            && self.claims_match(target)
+        self.network_matches(target) && self.subject_matches(target) && self.claims_match(target)
     }
 
     fn network_matches(&self, target: &Target) -> bool {
@@ -91,7 +89,10 @@ impl PolicyRule {
         }
         if !self.subject_matches(target) {
             return Some(match target.subject.as_deref() {
-                Some(subject) => format!("subject {} not allowed for {}:{}", subject, target.ip, target.port),
+                Some(subject) => format!(
+                    "subject {} not allowed for {}:{}",
+                    subject, target.ip, target.port
+                ),
                 None => format!("subject required for {}:{}", target.ip, target.port),
             });
         }
@@ -203,8 +204,8 @@ mod tests {
 
     #[test]
     fn policy_denies_unlisted_port() {
-        let rule = PolicyRule::parse("10.0.0.0/24", vec![22], Vec::new(), BTreeMap::new())
-            .expect("rule");
+        let rule =
+            PolicyRule::parse("10.0.0.0/24", vec![22], Vec::new(), BTreeMap::new()).expect("rule");
         let policy = Policy { allow: vec![rule] };
         let target = Target::parse("10.0.0.5", 443).expect("target");
         assert!(matches!(policy.evaluate(&target), Decision::Deny { .. }));
@@ -212,8 +213,8 @@ mod tests {
 
     #[test]
     fn policy_denies_outside_cidr() {
-        let rule = PolicyRule::parse("10.0.0.0/24", vec![22], Vec::new(), BTreeMap::new())
-            .expect("rule");
+        let rule =
+            PolicyRule::parse("10.0.0.0/24", vec![22], Vec::new(), BTreeMap::new()).expect("rule");
         let policy = Policy { allow: vec![rule] };
         let target = Target::parse("10.0.1.5", 22).expect("target");
         assert!(matches!(policy.evaluate(&target), Decision::Deny { .. }));
@@ -221,8 +222,8 @@ mod tests {
 
     #[test]
     fn policy_rejects_empty_ports() {
-        let err = PolicyRule::parse("10.0.0.0/24", vec![], Vec::new(), BTreeMap::new())
-            .unwrap_err();
+        let err =
+            PolicyRule::parse("10.0.0.0/24", vec![], Vec::new(), BTreeMap::new()).unwrap_err();
         assert!(err.contains("ports"));
     }
 
@@ -294,6 +295,8 @@ mod tests {
         let policy = Policy::from_config(&cfg).expect("policy");
         let decision = policy.evaluate(&target);
 
-        assert!(matches!(decision, Decision::Deny { ref reason } if reason.contains("subject required")));
+        assert!(
+            matches!(decision, Decision::Deny { ref reason } if reason.contains("subject required"))
+        );
     }
 }

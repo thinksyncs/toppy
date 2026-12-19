@@ -5,8 +5,8 @@
 //! status (e.g. "pass", "warn", "fail"), and a summary explaining
 //! the result. The overall status is aggregated across all checks.
 
-use crate::config;
 use crate::auth::{extract_jwt_identity, AuthIdentity};
+use crate::config;
 use crate::policy::{Decision, Policy, Target};
 use bytes::{Buf, Bytes};
 use h3::ext::Protocol;
@@ -776,27 +776,27 @@ pub fn doctor_check() -> DoctorReport {
                     _ => AuthIdentity::default(),
                 };
                 match parse_policy_target(&target_spec, auth_identity) {
-                Ok(target) => match cfg.policy.as_ref() {
-                    Some(policy_cfg) => match Policy::from_config(policy_cfg) {
-                        Ok(policy) => match policy.evaluate(&target) {
-                            Decision::Allow => checks.push(mk(
-                                "policy.denied",
-                                "pass",
-                                format!("target {}:{} allowed", target.ip, target.port),
-                            )),
-                            Decision::Deny { reason } => {
-                                checks.push(mk("policy.denied", "fail", reason))
-                            }
+                    Ok(target) => match cfg.policy.as_ref() {
+                        Some(policy_cfg) => match Policy::from_config(policy_cfg) {
+                            Ok(policy) => match policy.evaluate(&target) {
+                                Decision::Allow => checks.push(mk(
+                                    "policy.denied",
+                                    "pass",
+                                    format!("target {}:{} allowed", target.ip, target.port),
+                                )),
+                                Decision::Deny { reason } => {
+                                    checks.push(mk("policy.denied", "fail", reason))
+                                }
+                            },
+                            Err(err) => checks.push(mk("policy.denied", "fail", err)),
                         },
-                        Err(err) => checks.push(mk("policy.denied", "fail", err)),
+                        None => checks.push(mk("policy.denied", "warn", "policy not configured")),
                     },
-                    None => checks.push(mk("policy.denied", "warn", "policy not configured")),
-                },
-                Err(err) => {
-                    checks.push(mk("policy.denied", "fail", err));
+                    Err(err) => {
+                        checks.push(mk("policy.denied", "fail", err));
+                    }
                 }
             }
-            },
             Err(_) => checks.push(mk(
                 "policy.denied",
                 "warn",
