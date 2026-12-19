@@ -1,3 +1,9 @@
+mod delivery;
+mod receipt;
+pub use delivery::{deliver_entry, deliver_log, queue_entry};
+pub use receipt::{validate_delivery, AuditHead, AuditReceipt};
+use std::io::Read;
+
 use ring::digest;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
@@ -43,7 +49,7 @@ impl From<serde_json::Error> for AuditError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct AuditEvent {
     pub actor: String,
     pub action: String,
@@ -56,7 +62,7 @@ pub struct AuditEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct AuditEntry {
     pub version: u32,
     pub seq: u64,
@@ -348,13 +354,6 @@ pub struct AuditRemoteVerifyConfig {
     pub retry_backoff_ms: u64,
 }
 
-#[derive(Debug, Deserialize)]
-struct AuditRemoteVerifyResponse {
-    verified: Option<bool>,
-    ok: Option<bool>,
-    message: Option<String>,
-}
-
 pub fn load_entries(path: impl AsRef<Path>) -> Result<Vec<AuditEntry>, AuditError> {
     let file = File::open(path.as_ref())?;
     let reader = BufReader::new(file);
@@ -372,20 +371,25 @@ pub fn load_entries(path: impl AsRef<Path>) -> Result<Vec<AuditEntry>, AuditErro
 }
 
 pub fn ship_entry(entry: &AuditEntry, cfg: &AuditShipConfig) -> Result<(), AuditError> {
-    with_retry(cfg.retry_attempts, cfg.retry_backoff_ms, || {
-        let client = audit_http_client(cfg.timeout_secs)?;
-        let response = audit_post_json(&client, &cfg.url, cfg.token.as_deref(), entry)
-            .map_err(|e| AuditError::Ship(format!("failed to ship audit entry: {}", e)))?;
-        handle_audit_http_response("ship failed", response)
-    })
+    send(std::slice::from_ref(entry), serde_json::to_vec(entry)?, cfg)
 }
 
 pub fn ship_entries(entries: &[AuditEntry], cfg: &AuditShipConfig) -> Result<(), AuditError> {
+    send(entries, serde_json::to_vec(entries)?, cfg)
+}
+
+fn send(entries: &[AuditEntry], data: Vec<u8>, cfg: &AuditShipConfig) -> Result<(), AuditError> {
+    let client = audit_http_client(cfg.timeout_secs)?;
     with_retry(cfg.retry_attempts, cfg.retry_backoff_ms, || {
-        let client = audit_http_client(cfg.timeout_secs)?;
-        let response = audit_post_json(&client, &cfg.url, cfg.token.as_deref(), entries)
-            .map_err(|e| AuditError::Ship(format!("failed to ship audit batch: {}", e)))?;
-        handle_audit_http_response("batch ship failed", response)
+        post(
+            &client,
+            &cfg.url,
+            cfg.token.as_deref(),
+            &data,
+            entries,
+            false,
+        )
+        .map(|_| ())
     })
 }
 
@@ -394,73 +398,63 @@ pub fn verify_chain_remote(
     cfg: &AuditRemoteVerifyConfig,
 ) -> Result<String, AuditError> {
     let entries = load_entries(path)?;
+    let data = serde_json::to_vec(&entries)?;
+    let client = audit_http_client(cfg.timeout_secs)?;
     with_retry(cfg.retry_attempts, cfg.retry_backoff_ms, || {
-        let client = audit_http_client(cfg.timeout_secs)?;
-        let response = audit_post_json(&client, &cfg.url, cfg.token.as_deref(), &entries)
-            .map_err(|e| AuditError::Ship(format!("failed to request remote verify: {}", e)))?;
-        let status = response.status();
-        let body = response.text().map_err(|e| {
-            AuditError::Ship(format!("failed to read remote verify response: {}", e))
-        })?;
-        if !status.is_success() {
-            return Err(AuditError::Ship(format!(
-                "remote verify failed: {} {}",
-                status,
-                body.trim()
-            )));
-        }
-        if body.trim().is_empty() {
-            return Ok("remote verify ok".to_string());
-        }
-        if let Ok(parsed) = serde_json::from_str::<AuditRemoteVerifyResponse>(&body) {
-            if parsed.verified == Some(false) || parsed.ok == Some(false) {
-                return Err(AuditError::Ship(parsed.message.unwrap_or_else(|| {
-                    "remote verify rejected the audit chain".to_string()
-                })));
-            }
-            return Ok(parsed
-                .message
-                .unwrap_or_else(|| "remote verify ok".to_string()));
-        }
-        Ok(body.trim().to_string())
+        post(
+            &client,
+            &cfg.url,
+            cfg.token.as_deref(),
+            &data,
+            &entries,
+            true,
+        )
     })
 }
 
 fn audit_http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, AuditError> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| AuditError::Ship(format!("failed to build HTTP client: {}", e)))
+        .map_err(|_| AuditError::Ship("failed to build HTTP client".into()))
 }
 
-fn audit_post_json<T: Serialize + ?Sized>(
+fn post(
     client: &reqwest::blocking::Client,
     url: &str,
     token: Option<&str>,
-    payload: &T,
-) -> Result<reqwest::blocking::Response, reqwest::Error> {
-    let mut request = client.post(url).json(payload);
+    data: &[u8],
+    entries: &[AuditEntry],
+    verify: bool,
+) -> Result<String, AuditError> {
+    if entries.is_empty() || data.len() > receipt::MAX_BATCH_BYTES {
+        return Err(AuditError::Ship(
+            "empty or oversized audit submission".into(),
+        ));
+    }
+    let mut request = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", sha256_hex(data))
+        .body(data.to_vec());
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
-    request.send()
-}
-
-fn handle_audit_http_response(
-    prefix: &str,
-    response: reqwest::blocking::Response,
-) -> Result<(), AuditError> {
-    if response.status().is_success() {
-        return Ok(());
+    let response = request
+        .send()
+        .map_err(|e| AuditError::Ship(format!("delivery failed: {}", e.without_url())))?;
+    if !response.status().is_success() {
+        return Err(AuditError::Ship(format!(
+            "receiver returned {}",
+            response.status()
+        )));
     }
-    let status = response.status();
-    let body = response.text().unwrap_or_default();
-    Err(AuditError::Ship(format!(
-        "{}: {} {}",
-        prefix,
-        status,
-        body.trim()
-    )))
+    let mut bytes = Vec::new();
+    response
+        .take(receipt::MAX_RECEIPT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    receipt::check_receipt(&bytes, entries, verify)
 }
 
 fn with_retry<T, F>(retry_attempts: u32, retry_backoff_ms: u64, mut f: F) -> Result<T, AuditError>
@@ -627,6 +621,52 @@ mod tests {
         stream
             .write_all(response.as_bytes())
             .expect("write response");
+    }
+
+    #[test]
+    fn explicit_rejection_stays_pending_until_a_matching_http_receipt() {
+        let dir = temp_path("delivery-http");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        let entry = append_event(
+            &path,
+            10,
+            AuditEvent {
+                actor: "sample".into(),
+                action: "inspect".into(),
+                target: "fixture".into(),
+                allowed: true,
+                auth_subject: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+        let ack = serde_json::json!({"ok":true,"count":1,"last_seq":1,"last_hash":entry.hash})
+            .to_string();
+        let Some(server) = MockAuditServer::start(vec![
+            (200, r#"{"ok":false}"#.into()),
+            (200, r#"{"ok":true,"count":2}"#.into()),
+            (200, ack),
+        ]) else {
+            fs::remove_dir_all(dir).unwrap();
+            eprintln!("loopback unavailable; HTTP test skipped");
+            return;
+        };
+        let cfg = AuditShipConfig {
+            url: server.url().into(),
+            token: None,
+            timeout_secs: 2,
+            retry_attempts: 0,
+            retry_backoff_ms: 0,
+        };
+        assert!(deliver_log(&path, &cfg, 1, false).is_err());
+        assert!(deliver_log(&path, &cfg, 1, true).is_err());
+        assert_eq!(deliver_log(&path, &cfg, 1, true).unwrap(), 1);
+        assert_eq!(deliver_log(&path, &cfg, 1, true).unwrap(), 0);
+        let bodies = server.bodies();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[0], bodies[2]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

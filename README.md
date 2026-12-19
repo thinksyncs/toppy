@@ -46,7 +46,7 @@ cargo run -p toppy-cli -- doctor --json
 - `toppy up --target <ip:port> --listen <ip:port> [--once]`: local TCP forwarder.
 - `toppy udp --target <ip:port> --listen <ip:port>`: local UDP proxy over CONNECT-UDP.
 - `toppy audit verify [--path <file>]`: verify local tamper-evident audit logs.
-- `toppy audit ship [--path <file>] [--batch-size <n>]`: replay local audit logs to the configured remote endpoint in batches.
+- `toppy audit ship [--path <file>] [--batch-size <n>] [--pending]` replays a log in batches. Add `--pending` to retry only unacknowledged entries for the current destination.
 - `toppy audit remote-verify --url <url> [--path <file>]`: submit the local audit chain to a remote verifier.
 
 Additional behavior:
