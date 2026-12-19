@@ -75,8 +75,9 @@ if [[ -z "$echo_ip" ]]; then
 fi
 
 config_file="$(mktemp)"
-audit_log="$(mktemp)"
 audit_tmp_dir="$(mktemp -d)"
+audit_log="${audit_tmp_dir}/audit.jsonl"
+export TOPPY_AUDIT_LOG="$audit_log"
 audit_requests="${audit_tmp_dir}/requests.jsonl"
 audit_port_file="${audit_tmp_dir}/port"
 python3 -u - "$audit_tmp_dir" <<'PY' >/tmp/toppy-audit-mock.log 2>&1 &
@@ -99,6 +100,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "path": self.path,
             "authorization": self.headers.get("Authorization"),
             "body": raw.decode("utf-8"),
+            "key": self.headers.get("Idempotency-Key"),
         }
         with requests_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record))
@@ -107,6 +109,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             payload = {"verified": True, "message": "remote verified"}
         else:
             payload = {"ok": True}
+        body = json.loads(raw)
+        entries = body if isinstance(body, list) else [body]
+        head = entries[-1]
+        payload.update(count=len(entries), last_seq=head["seq"], last_hash=head["hash"])
         encoded = json.dumps(payload).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -159,12 +165,11 @@ EOF
 
 output="$(
   TOPPY_CONFIG="$config_file" \
-  TOPPY_AUDIT_LOG_PATH="$audit_log" \
   TOPPY_DOCTOR_TUN=pass \
   TOPPY_DOCTOR_NET=pass \
   cargo run -p toppy-cli -- doctor --json
 )"
-TOPPY_CONFIG="$config_file" TOPPY_AUDIT_LOG_PATH="$audit_log" cargo run -p toppy-cli -- udp --listen 127.0.0.1:19000 --target "${echo_ip}:9999" >/tmp/toppy-udp-proxy.log 2>&1 &
+TOPPY_CONFIG="$config_file" cargo run -p toppy-cli -- udp --listen 127.0.0.1:19000 --target "${echo_ip}:9999" >/tmp/toppy-udp-proxy.log 2>&1 &
 udp_pid=$!
 
 for _ in {1..40}; do
@@ -196,11 +201,12 @@ printf '%s' "$output" | python3 -c $'import json,sys\n\ndata = json.load(sys.std
 
 printf '%s' "$output" | python3 -c $'import json,sys\n\ndata = json.load(sys.stdin)\nchecks = {c[\"id\"]: c for c in data.get(\"checks\", [])}\nfor required in (\"masque.connect_udp\", \"masque.connect_udp.datagram\"):\n    if required not in checks:\n        raise SystemExit(f\"missing check: {required}\")\n\nhandshake = checks[\"masque.connect_udp\"][\"status\"]\nif handshake != \"pass\":\n    raise SystemExit(f\"masque.connect_udp status: {handshake}\")\necho = checks[\"masque.connect_udp.datagram\"][\"status\"]\nif echo != \"pass\":\n    raise SystemExit(f\"masque.connect_udp.datagram status: {echo}\")\n'
 
-TOPPY_AUDIT_LOG_PATH="$audit_log" cargo run -p toppy-cli -- audit verify --path "$audit_log"
-TOPPY_AUDIT_LOG_PATH="$audit_log" TOPPY_AUDIT_SHIP_URL="$audit_ship_url" TOPPY_AUDIT_SHIP_TOKEN="ship-token" TOPPY_AUDIT_SHIP_BATCH_SIZE=1 cargo run -p toppy-cli -- audit ship --path "$audit_log"
-TOPPY_AUDIT_LOG_PATH="$audit_log" TOPPY_AUDIT_VERIFY_URL="$audit_verify_url" TOPPY_AUDIT_VERIFY_TOKEN="verify-token" cargo run -p toppy-cli -- audit remote-verify --path "$audit_log"
+cargo run -p toppy-cli -- audit verify --path "$audit_log"
+TOPPY_AUDIT_SHIP_URL="$audit_ship_url" TOPPY_AUDIT_SHIP_TOKEN="ship-token" TOPPY_AUDIT_SHIP_BATCH_SIZE=1 cargo run -p toppy-cli -- audit ship --path "$audit_log"
+TOPPY_AUDIT_VERIFY_URL="$audit_verify_url" TOPPY_AUDIT_VERIFY_TOKEN="verify-token" cargo run -p toppy-cli -- audit remote-verify --path "$audit_log"
 
 python3 - <<'PY' "$audit_requests"
+import hashlib
 import json
 import sys
 
@@ -219,14 +225,26 @@ if not all(req["authorization"] == "Bearer ship-token" for req in ship):
 if verify[0]["authorization"] != "Bearer verify-token":
     raise SystemExit("verify request missing bearer token")
 
-for req in ship:
+for req in requests:
+    if req["key"] != hashlib.sha256(req["body"].encode("utf-8")).hexdigest():
+        raise SystemExit("incorrect audit idempotency key")
+
+# Replay uses arrays, then the successful command records its own live event.
+replayed = []
+for req in ship[:-1]:
     body = json.loads(req["body"])
-    if not isinstance(body, list) or not body:
-        raise SystemExit("ship payload was not a non-empty JSON array")
+    if not isinstance(body, list) or len(body) != 1:
+        raise SystemExit("expected one entry per replay batch")
+    replayed.extend(body)
+live = json.loads(ship[-1]["body"])
+if not isinstance(live, dict) or live.get("event", {}).get("action") != "audit.ship":
+    raise SystemExit("missing live shipping result")
 
 verify_body = json.loads(verify[0]["body"])
 if not isinstance(verify_body, list) or not verify_body:
     raise SystemExit("verify payload was not a non-empty JSON array")
+if not replayed or replayed + [live] != verify_body:
+    raise SystemExit("shipped records do not match the verified chain")
 if not any(entry.get("event", {}).get("action") == "doctor" for entry in verify_body):
     raise SystemExit("verify payload missing doctor audit entry")
 PY
