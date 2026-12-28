@@ -13,7 +13,68 @@ on:
         default: ""
 
 jobs:
+  scope:
+    name: Select Rust checks
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && !github.event.created && !github.event.deleted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      rust: ${{ steps.plan.outputs.rust }}
+      integration: ${{ steps.plan.outputs.integration }}
+      e2e: ${{ steps.plan.outputs.e2e }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select from the complete diff
+        id: plan
+        continue-on-error: true
+        shell: python3 -I {0}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          import os
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          # Only explicit exclusions may skip a check. Missing output runs it.
+          base, head = os.environ["BASE"], os.environ["HEAD_SHA"]
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              bases = git("merge-base", "--all", base, head).splitlines()
+              if len(bases) != 1:
+                  raise SystemExit(0)
+              base = bases[0].decode()
+          raw = git("diff", "--name-only", "-z", "--no-renames",
+                    "--ignore-submodules=none", base, head, "--")
+          if not raw:
+              raise SystemExit(0)
+          paths = set(os.fsdecode(raw[:-1]).split("\0"))
+          # The site is published independently. Unknown inputs affect all checks.
+          docs = {"README.md", "AGENTS.md", "spec.md", "docs/auth-design.md",
+                  "docs/audit-ops.md", "scripts/gen_drawio.py"}
+          paths = {p for p in paths if p not in docs and not p.startswith(
+              (".beads/", "education/", "diagrams/"))}
+          compose = {"docker-compose.yml", "scripts/it-compose.sh", "crates/toppy-gw/Dockerfile"}
+          tcp = {"scripts/e2e-tcp.sh"}
+          # cargo-deny always runs, including on advisory/config changes.
+          other = paths - compose - tcp - {"deny.toml", "scripts/e2e-rdp.ps1"}
+          if not other:
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  print("rust=skip", file=out)
+                  if not paths & compose:
+                      print("integration=skip", file=out)
+                  if not paths & tcp:
+                      print("e2e=skip", file=out)
+
   fmt:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.rust != 'skip') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,6 +84,8 @@ jobs:
       - run: cargo fmt --check
 
   clippy:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.rust != 'skip') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,6 +103,8 @@ jobs:
           command: check
 
   test:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.rust != 'skip') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,6 +112,8 @@ jobs:
       - run: cargo test
 
   integration:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.integration != 'skip') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,6 +121,8 @@ jobs:
       - run: ./scripts/it-compose.sh
 
   e2e:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.e2e != 'skip') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -81,6 +150,8 @@ jobs:
           if-no-files-found: warn
 
   windows-wintun-doctor:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.rust != 'skip') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
